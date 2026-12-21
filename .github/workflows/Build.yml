@@ -1,0 +1,105 @@
+name: Build CleoSA (AML)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ekstrak CleoSA-Project.zip
+        run: |
+          ZIP=$(find . -maxdepth 3 -name 'CleoSA-Project.zip' -not -path './.git/*' | head -n1)
+          if [ -z "$ZIP" ]; then
+            echo "CleoSA-Project.zip tidak ada di repo. Upload dulu ke halaman utama repo."
+            exit 1
+          fi
+          echo "ZIP: $ZIP"
+          rm -rf proj proj_inner
+          mkdir proj
+          unzip -q "$ZIP" -d proj
+          if [ ! -f proj/main.cpp ]; then
+            SUB=$(find proj -maxdepth 2 -name main.cpp | head -n1)
+            if [ -n "$SUB" ]; then
+              mv "$(dirname "$SUB")" proj_inner
+              rm -rf proj
+              mv proj_inner proj
+            fi
+          fi
+          for f in main.cpp Android.mk Application.mk java/com/fuwnan/cleosa/Menu.java; do
+            if [ ! -f "proj/$f" ]; then
+              echo "File $f tidak ada di dalam ZIP."
+              exit 1
+            fi
+          done
+          echo "Proyek lengkap:"
+          find proj -type f
+
+      - name: Ambil header AML (folder mod)
+        run: |
+          cd proj
+          curl -fL -o aml.zip https://github.com/RusJJ/AndroidModLoader/archive/refs/heads/main.zip
+          unzip -q aml.zip
+          rm -rf mod
+          mv AndroidModLoader-main/mod ./mod
+          rm -rf AndroidModLoader-main aml.zip
+
+      - name: Ambil isautils.h (SAUtils)
+        run: |
+          cd proj
+          curl -fL -o isautils.h https://github.com/AndroidModLoader/SAUtils/raw/main/isautils.h
+
+      - name: Kompilasi UI Java -> DEX -> dex_data.h
+        run: |
+          cd proj
+          ANDROID_JAR=""
+          for d in $(ls -d "$ANDROID_HOME"/platforms/android-* | grep -v -E 'beta|ext|preview' | sort -V -r); do
+            if [ -f "$d/android.jar" ]; then ANDROID_JAR="$d/android.jar"; break; fi
+          done
+          D8=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/d8
+          echo "android.jar = $ANDROID_JAR"
+          echo "d8 = $D8"
+          if [ -z "$ANDROID_JAR" ]; then echo "android.jar tidak ketemu"; exit 1; fi
+          SRC=$(find ./java -name '*.java')
+          echo "sumber java: $SRC"
+          mkdir -p build/classes build/dex
+          javac --release 8 -Xlint:-options -cp "$ANDROID_JAR" -d build/classes $SRC
+          "$D8" --release --min-api 26 --lib "$ANDROID_JAR" --output build/dex $(find build/classes -name '*.class')
+          python3 - <<'PY'
+          data = open('build/dex/classes.dex', 'rb').read()
+          with open('dex_data.h', 'w') as f:
+              f.write('static const unsigned char CLEOSA_DEX[] = {\n')
+              for i in range(0, len(data), 16):
+                  f.write(','.join('0x%02x' % b for b in data[i:i+16]) + ',\n')
+              f.write('};\n')
+              f.write('static const unsigned int CLEOSA_DEX_LEN = %d;\n' % len(data))
+          print('dex bytes:', len(data))
+          PY
+
+      - name: Install Android NDK r24
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r24
+          local-cache: true
+
+      - name: Build native
+        run: |
+          cd proj
+          ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk -j$(nproc)
+
+      - name: Upload libCleoSA.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libCleoSA-arm64
+          path: proj/libs/arm64-v8a/libCleoSA.so
